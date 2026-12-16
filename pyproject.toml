@@ -1,0 +1,95 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lada-ltx"
+version = "0.11.3"
+description = "Lada-LTX"
+requires-python = ">=3.12"
+dependencies = [
+  # Exact pin: the release VALI wheel is built against the same pyav-ffmpeg libraries
+  # this wheel bundles, so bump both together.
+  "av==18.1.0",
+  "numpy>=1.26",
+  "psutil",
+  "diffusers",
+  "huggingface-hub",
+  "safetensors",
+  "requests",
+  "mmengine==0.10.7",
+  "opencv-python<5",
+  "Pillow",
+  "tqdm",
+  "customtkinter==6.0.0",
+  "tkinterdnd2",
+  "python-vlc==3.0.21203",
+  # Older versions cannot reconstruct YOLO checkpoints under the release's weights-only policy.
+  "ultralytics>=8.4.96,<8.5",
+  # Not imported directly; ultralytics needs it to export YOLO models for TensorRT.
+  "onnx",
+  "cryptography>=42",
+]
+
+[project.scripts]
+lada-ltx = "lada_ltx.main:main"
+
+[project.optional-dependencies]
+nvidia = [
+  "torch==2.12.1+cu130",
+  "torchvision==0.27.1+cu130",
+  "tensorrt==10.16.1.11",
+  "torch-tensorrt==2.12.0",
+  "nvidia-vfx",
+  # LTX self-attention kernel (INT8, prebuilt abi3 wheels for Linux and Windows).
+  "comfy-kitchen==0.2.38",
+  "scipy",
+  # torch.compile and the LTX Triton kernels; Linux torch wheels bring triton 3.7.1 themselves.
+  "triton-windows==3.7.1.post27; sys_platform == 'win32'",
+  # The VALI decode backend needs the corruption-tolerant fork (codeberg.org/lada2/vali,
+  # DecodeSingleSurfaceAsyncDetailed); with the stock PyPI wheel the reader
+  # falls back to PyAV at open time. Release builds use the fork wheel.
+  "python_vali==4.8.8",
+]
+amd = [
+  # Must match the ROCm 10.0 wheels (stable.repo.amd.com/rocm/whl-next) on both
+  # OSes; an unsatisfiable pin makes uv silently swap in the PyPI CUDA build.
+  "torch==2.12.0",
+  "torchvision==0.27.0",
+  # AMD runs RF-DETR through the rfdetr torch model (ROCm), not ONNX/MIGraphX,
+  # which sidesteps the Windows-only MIGraphX wheels (see issue #240).
+  "rfdetr==1.8.3",
+  # Newer transformers imports FSDP while resolving AutoBackbone, but the
+  # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
+  "transformers==5.1.0",
+  "numpy==1.26.4",
+]
+dev = [
+  "nuitka>=2.4",
+  "pytest",
+  "pytest-cov",
+  "scikit-build",
+  "cmake",
+  "ninja",
+]
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.package-data]
+"lada_ltx.media" = ["*.fatbin"]
+"lada_ltx.ltx.native" = [
+  "*.cpp", "*.cu", "*.h",
+  "sage_attention/*.cu", "sage_attention/*.cuh", "sage_attention/*.h", "sage_attention/NOTICE",
+]
+
+[tool.setuptools.packages.find]
+include = ["lada_ltx*"]
+exclude = ["lada_ltx.protection.keytool*", "lada_ltx.protection.tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+  "ignore:'maxsplit' is passed as positional argument:DeprecationWarning:mmengine\\.utils\\.misc",
+  "ignore:`torch\\.jit\\.script` is deprecated:DeprecationWarning",
+]

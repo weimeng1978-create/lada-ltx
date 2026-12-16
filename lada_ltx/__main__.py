@@ -1,0 +1,108 @@
+import logging
+import os
+import sys
+from pathlib import Path, PureWindowsPath
+
+logger = logging.getLogger(__name__)
+
+from lada_ltx import startup_timing  # noqa: F401  captures PROCESS_START near process start
+from lada_ltx._frozen import is_frozen
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        os.environ.setdefault("OMP_WAIT_POLICY", "passive")
+    os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+
+if __name__ == "__main__" and sys.platform in ("linux", "win32") and is_frozen():
+    from lada_ltx.protection import initialize_runtime
+    try:
+        initialize_runtime()
+    except Exception as error:
+        if sys.argv[1:2] == ["--ltx-worker"]:
+            from lada_ltx.protection.ltx_worker import report_startup_failure
+            report_startup_failure(error)
+        raise
+
+import multiprocessing
+
+# Wire CUDA/TensorRT/native-lib DLL search before any torch/native import. The Nuitka
+# build has no PyInstaller runtime hook, so this is the only place it runs; without it
+# torch's CUDA init depends on ambient PATH and randomly fails the system check.
+from lada_ltx.packaging.windows_dll_paths import configure_windows_dll_search_paths
+
+configure_windows_dll_search_paths()
+
+if sys.argv[1:2] == ["--ltx-worker"]:
+    expected_args = 6 if is_frozen() else 2
+    if len(sys.argv) != expected_args or any(not value.isascii() or not value.isdecimal() for value in sys.argv[2:]):
+        raise SystemExit("Invalid LTX worker launch.")
+    from lada_ltx.protection.ltx_worker import worker_main
+
+    worker_main()
+    raise SystemExit(0)
+
+if len(sys.argv) >= 3 and sys.argv[1] == "--compile-engines":
+    from lada_ltx.engine_compiler import EngineCompilationRequest, _subprocess_compile
+    _subprocess_compile(EngineCompilationRequest.from_json(sys.argv[2]))
+    sys.exit(0)
+
+_LADA_LTX_MAIN_PID = os.environ.get("LADA_LTX_MAIN_PID")
+if _LADA_LTX_MAIN_PID and str(os.getpid()) != _LADA_LTX_MAIN_PID:
+    if len(sys.argv) < 2 or sys.argv[1] != "--multiprocessing-fork":
+        sys.exit(0)
+if multiprocessing.parent_process() is not None:
+    sys.exit(0)
+os.environ["LADA_LTX_MAIN_PID"] = str(os.getpid())
+
+from lada_ltx.bootstrap import sanitize_sys_path_for_local_dev
+from lada_ltx.os_utils import drop_console_window
+
+if not is_frozen():
+    sanitize_sys_path_for_local_dev(Path(__file__).resolve().parent)
+
+
+def _preload_native_libs():
+    """Import native media libraries before tkinter on Linux.
+
+    On Linux, loading Tcl/Tk (via customtkinter) first can introduce shared
+    library conflicts that prevent PyAV's bundled libav from initializing.
+    Importing it before tkinter avoids this.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        import av  # noqa: F401
+    except Exception:
+        logger.warning("Native preload of av failed", exc_info=True)
+
+
+def _wants_cli(argv: list[str]) -> bool:
+    if sys.platform == "win32":
+        exe_stem = PureWindowsPath(argv[0]).stem.lower()
+        if exe_stem in ("lada-ltx-cli", "lada-ltx-gui"):
+            return exe_stem == "lada-ltx-cli"
+    return len(argv) > 1
+
+
+if __name__ == "__main__":
+    if not (sys.platform in ("linux", "win32") and is_frozen()):
+        multiprocessing.freeze_support()
+
+if multiprocessing.parent_process() is None:
+    if _wants_cli(sys.argv):
+        if len(sys.argv) == 1:
+            from lada_ltx.main import build_parser
+
+            build_parser().print_help()
+            raise SystemExit(0)
+
+        from lada_ltx.main import main
+
+        main()
+    else:
+        if os.environ.get("LADA_LTX_GUI_FONT_PROBE") != "1":
+            drop_console_window()
+        _preload_native_libs()
+        from lada_ltx.gui import run_gui
+
+        run_gui()

@@ -1,0 +1,11 @@
+# Default-deny build context. Only what the env/wheels images need enters the context
+*
+!pyproject.toml
+!README.md
+!patches
+!lada_ltx/protection/keytool/wheels
+!lada_ltx/protection/keytool/native_obfuscation.py
+!lada_ltx/protection/keytool/clang_runner.py
+!lada_ltx/protection/keytool/build-tools-bootstrap.txt
+!lada_ltx/protection/keytool/build-tools.txt
+!lada_ltx/protection/keytool/build-tools-vali.txt

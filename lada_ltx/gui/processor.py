@@ -1,0 +1,564 @@
+"""Background processor for video processing jobs."""
+
+import logging
+import threading
+import traceback
+import time
+from pathlib import Path
+from dataclasses import dataclass, replace
+from typing import Callable
+
+from concurrent.futures import Future
+
+from lada_ltx.gui.models import DEFAULT_OUTPUT_PATTERN, JobItem, JobStatus, AppSettings
+from lada_ltx.job_resume import ResumeMismatchError, find_resume_output, run_with_resume_prompt
+from lada_ltx.gui.video_session import build_image_session, build_video_session, release_session_memory, video_session_config
+from lada_ltx.media.probe import UnsupportedVideoError
+from lada_ltx.media import media_files
+from lada_ltx.media.media_files import folder_output_path, unique_path
+from lada_ltx.progressbar import StageProgress
+from lada_ltx.session_config import SessionConfig
+from lada_ltx.session_factory import RestorationSession, build_pipeline, ltx_auto_split
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ProgressUpdate:
+    job_id: int
+    status: JobStatus
+    progress: float = 0.0
+    fps: float = 0.0
+    eta_seconds: float = 0.0
+    frames_processed: int = 0
+    total_frames: int = 0
+    message: str = ""
+    stage: StageProgress | None = None
+
+
+class ProgressGate:
+    """Lets one progress update through per ``interval`` seconds, and always the first
+    update of an LTX pass, so a pass that starts by loading a model never shows the last one."""
+
+    def __init__(self, interval: float) -> None:
+        self._interval = interval
+        self._last_time = float("-inf")
+        self._last_stage: str | None = None
+
+    def admits(self, now: float, stage: StageProgress | None) -> bool:
+        name = stage.name if stage is not None else None
+        if now - self._last_time < self._interval and name == self._last_stage:
+            return False
+        self._last_time = now
+        self._last_stage = name
+        return True
+
+
+class ProcessingStopped(Exception):
+    """Raised inside a job when the user stopped processing."""
+
+
+def _pipeline_was_stopped(pipeline) -> bool:
+    return bool(pipeline.cancel_requested) and not bool(pipeline.completed)
+
+
+def _cleanup_torch(torch_mod) -> None:
+    import gc
+
+    gc.collect()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.synchronize()
+        torch_mod.cuda.empty_cache()
+        torch_mod.cuda.ipc_collect()
+        torch_mod.cuda.reset_peak_memory_stats()
+
+
+def build_job_encoder_settings(settings: AppSettings, codec: str) -> dict:
+    # Built per job (not cached in the video session) so a codec change
+    # between queued jobs is always validated against the selected codec.
+    from lada_ltx.accelerator import AcceleratorVendor, vendor_for_device
+    from lada_ltx.media.encoder_settings import (
+        encoder_cq_spec,
+        parse_encoder_settings,
+        validate_encoder_cq,
+        validate_encoder_settings,
+    )
+
+    vendor = vendor_for_device()
+    cq = (
+        encoder_cq_spec(codec, vendor).default
+        if settings.encoder_cq is None
+        else settings.encoder_cq
+    )
+    validate_encoder_cq(cq, codec=codec, vendor=vendor)
+    encoder_settings = {"cq": cq}
+    if settings.encoder_custom_args:
+        custom_settings = parse_encoder_settings(settings.encoder_custom_args)
+        cq_aliases = {"cq"}
+        if vendor is AcceleratorVendor.AMD:
+            cq_aliases.add("qvbr_quality_level")
+        duplicates = sorted(cq_aliases & custom_settings.keys())
+        if duplicates:
+            raise ValueError(
+                "CQ is controlled by the quality slider; remove "
+                f"{', '.join(duplicates)} from custom encoder settings"
+            )
+        encoder_settings.update(custom_settings)
+    return validate_encoder_settings(encoder_settings, codec=codec, vendor=vendor)
+
+
+class Processor:
+    """Handles video processing in a background thread."""
+    
+    def __init__(
+        self,
+        on_progress: Callable[[ProgressUpdate], None] = None,
+        on_log: Callable[[str, str], None] = None,
+        on_complete: Callable[[bool], None] = None,
+        on_resume_conflict: Callable[[Path], Future] | None = None,
+    ):
+        self._on_progress = on_progress
+        self._on_log = on_log
+        self._on_complete = on_complete
+        self._on_resume_conflict = on_resume_conflict
+        
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        
+        self._jobs: list[JobItem] = []
+        self._settings: AppSettings | None = None
+        self._output_folder: str = ""
+        self._output_pattern: str = DEFAULT_OUTPUT_PATTERN
+
+        # Heavy models are loaded once and reused across consecutive jobs of the
+        # same type; the other session is unloaded when the type switches.
+        self._img_session: tuple | None = None      # (detector, restorer, device)
+        self._video_session: RestorationSession | None = None
+        self._current_pipeline = None
+        
+    def start(
+        self,
+        jobs: list[JobItem],
+        settings: AppSettings,
+        output_folder: str,
+        output_pattern: str,
+    ):
+        if self._thread and self._thread.is_alive():
+            return
+            
+        self._jobs = jobs
+        self._settings = settings
+        self._output_folder = output_folder
+        self._output_pattern = output_pattern
+        self._stop_event.clear()
+        
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        
+    def stop(self):
+        self._stop_event.set()
+        pipeline = self._current_pipeline
+        if pipeline is not None:
+            pipeline.cancel()
+
+    def join(self, timeout: float = 5.0):
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+        
+    def _log(self, level: str, message: str):
+        if self._on_log:
+            self._on_log(level, message)
+            
+    def _progress(self, update: ProgressUpdate):
+        if self._on_progress:
+            self._on_progress(update)
+            
+    def _next_pending_job(self) -> JobItem | None:
+        for job in self._jobs:
+            if job.status == JobStatus.PENDING:
+                return job
+        return None
+
+    def _run(self):
+        self._log("INFO", "Processing started")
+
+        try:
+            while not self._stop_event.is_set():
+                job = self._next_pending_job()
+                if job is None:
+                    break
+
+                self._process_job(job)
+                if job.status is JobStatus.PENDING:
+                    break  # stopped mid-job; it stays queued for the next run
+        finally:
+            self._close_image_session()
+            self._close_video_session()
+
+        queue_finished = not self._stop_event.is_set()
+        if queue_finished:
+            self._log("INFO", "Processing completed")
+        else:
+            self._log("INFO", "Processing stopped by user")
+        if self._on_complete:
+            self._on_complete(queue_finished)
+
+    def _process_job(self, job: JobItem):
+        snapshot = job.begin_processing()
+        if snapshot is None:
+            return
+        segments = snapshot.segments
+        self._log("INFO", f"Started processing {job.filename}")
+        self._progress(ProgressUpdate(
+            job_id=job.id,
+            status=JobStatus.PROCESSING,
+            message=f"Starting {job.filename}",
+        ))
+        
+        input_path = job.path
+        is_image = media_files.is_image(input_path)
+        job_settings = self._settings
+        if not is_image:
+            overrides = {}
+            if snapshot.detection_model is not None:
+                overrides["detection_model"] = snapshot.detection_model
+            if snapshot.detection_score_threshold is not None:
+                overrides["detection_score_threshold"] = snapshot.detection_score_threshold
+            if snapshot.vr_projection is not None:
+                overrides["vr_projection"] = snapshot.vr_projection
+            if overrides:
+                job_settings = replace(job_settings, **overrides)
+
+        output_path = folder_output_path(self._output_folder or input_path.parent, input_path, self._output_pattern)
+
+        # A stopped LTX job continues into the output it was writing, with its saved progress.
+        resumed_output = None
+        if not is_image:
+            working_dir = Path(job_settings.working_directory) if job_settings.working_directory else None
+            resumed_output = find_resume_output(working_dir, input_path, output_path)
+            if resumed_output is not None:
+                output_path = resumed_output
+                self._log("INFO", f"Continuing saved progress of {job.filename} -> {output_path.name}")
+
+        # Handle file conflict based on settings
+        if output_path.exists() and resumed_output is None:
+            file_conflict = self._settings.file_conflict
+            if file_conflict == "skip":
+                job.status = JobStatus.SKIPPED
+                self._progress(ProgressUpdate(
+                    job_id=job.id,
+                    status=JobStatus.SKIPPED,
+                    message=f"Output file already exists: {output_path.name}",
+                ))
+                self._log("WARNING", f"Skipped {job.filename}: output file already exists")
+                return
+            elif file_conflict == "auto_rename":
+                output_path = unique_path(output_path)
+                self._log("INFO", f"Renamed output to {output_path.name} to avoid overwrite")
+            # "overwrite" - just proceed and let the file be replaced
+        
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            if is_image:
+                self._close_video_session()
+            else:
+                self._close_image_session()
+            self._run_pipeline(job.id, input_path, output_path, segments=segments, settings=job_settings)
+            if not is_image:
+                self._run_post_export_video_command(input_path, output_path)
+
+            job.output_path = output_path
+            job.status = JobStatus.COMPLETED
+            self._progress(ProgressUpdate(
+                job_id=job.id,
+                status=JobStatus.COMPLETED,
+                progress=100.0,
+            ))
+            self._log("INFO", f"Finished processing {job.filename}")
+
+        except ProcessingStopped:
+            self._mark_stopped(job)
+
+        except ResumeMismatchError as e:
+            job.status = JobStatus.SKIPPED
+            self._progress(ProgressUpdate(
+                job_id=job.id,
+                status=JobStatus.SKIPPED,
+                message="Saved progress no longer matches the input or settings; kept it",
+            ))
+            self._log("WARNING", f"Skipped {job.filename}: {e}. Delete that folder or start over to replace it.")
+
+        except UnsupportedVideoError as e:
+            e.__traceback__ = None
+            job.status = JobStatus.SKIPPED
+            self._progress(ProgressUpdate(
+                job_id=job.id,
+                status=JobStatus.SKIPPED,
+                message=str(e),
+            ))
+            self._log("WARNING", f"Skipped {job.filename}: {e}")
+
+        except Exception as e:
+            tb = traceback.format_exc()
+            e.__traceback__ = None
+            job.status = JobStatus.ERROR
+            self._progress(ProgressUpdate(
+                job_id=job.id,
+                status=JobStatus.ERROR,
+                message=str(e),
+            ))
+            self._log("ERROR", f"Failed to process {job.filename}: {e}\n{tb}")
+
+        try:
+            import torch
+            _cleanup_torch(torch)
+        except Exception:
+            logger.warning("Torch cleanup failed after job", exc_info=True)
+
+    def _run_post_export_video_command(self, input_path: Path, output_path: Path) -> None:
+        command = self._settings.post_export_video_command.strip()
+        if not command:
+            return
+        if self._stop_event.is_set():
+            raise ProcessingStopped("Processing stopped")
+        from lada_ltx.post_export_action import (
+            PostExportVideoCommandCancelled,
+            run_post_export_video_command,
+        )
+
+        self._log("INFO", f"Running post-export command for {output_path.name}")
+        try:
+            run_post_export_video_command(
+                command,
+                input_path,
+                output_path,
+                self._stop_event.is_set,
+            )
+        except PostExportVideoCommandCancelled as exc:
+            raise ProcessingStopped("Processing stopped") from exc
+
+    def _mark_stopped(self, job: JobItem):
+        job.status = JobStatus.PENDING
+        self._progress(ProgressUpdate(
+            job_id=job.id,
+            status=JobStatus.PENDING,
+        ))
+        self._log("INFO", f"Stopped processing {job.filename}")
+
+    def _run_pipeline(
+        self,
+        job_id: int,
+        input_path: Path,
+        output_path: Path,
+        *,
+        segments: tuple,
+        settings: AppSettings,
+    ):
+        """Run one job; raises ProcessingStopped when the user stopped it."""
+        if media_files.is_image(input_path):
+            self._run_image_job(job_id, input_path, output_path)
+        else:
+            self._run_video_job(job_id, input_path, output_path, segments=segments, settings=settings)
+
+    def _ensure_video_session(self, settings: AppSettings):
+        """Compile engines + build the BasicVSR++ (and optional secondary) restorer
+        once; reused across consecutive video jobs."""
+        if self._video_session is not None:
+            return
+        self._video_session = build_video_session(
+            settings,
+            log=lambda msg: self._log("INFO", msg),
+        )
+        self._log("INFO", "Restoration models loaded (reused across video jobs)")
+
+    def _run_video_job(
+        self,
+        job_id: int,
+        input_path: Path,
+        output_path: Path,
+        *,
+        segments: tuple,
+        settings: AppSettings,
+    ):
+        if self._stop_event.is_set():
+            raise ProcessingStopped("Processing stopped")
+        codec = settings.codec
+        splice_plan = None
+        if segments:
+            from lada_ltx.media.probe import get_video_meta_data
+            from lada_ltx.media.splice import build_splice_plan, canonical_codec, probe_keyframes, validate_smart_render
+            metadata = get_video_meta_data(str(input_path))
+            codec = canonical_codec(metadata.codec_name)
+            validate_smart_render(
+                metadata,
+                output_path=output_path,
+                codec=codec,
+                retarget_high_fps=settings.retarget_high_fps,
+            )
+            splice_plan = build_splice_plan(
+                tuple(segments),
+                probe_keyframes(input_path, metadata),
+                duration=metadata.duration,
+            )
+        encoder_settings = build_job_encoder_settings(settings, codec)
+        config = video_session_config(settings, codec=codec, encoder_settings=encoder_settings)
+        self._ensure_video_session(settings)
+        s = self._video_session
+        self._prepare_job_detector(config, s)
+        if self._stop_event.is_set():
+            raise ProcessingStopped("Processing stopped")
+        gate = ProgressGate(0.1)
+
+        def progress_callback(
+            progress_pct: float, fps: float, eta_seconds: float, frames_done: int, total: int, stage: StageProgress | None
+        ):
+            if not gate.admits(time.monotonic(), stage):
+                return
+
+            if self._stop_event.is_set():
+                raise ProcessingStopped("Processing stopped")
+
+            self._progress(ProgressUpdate(
+                job_id=job_id,
+                status=JobStatus.PROCESSING,
+                progress=progress_pct,
+                fps=fps,
+                eta_seconds=eta_seconds,
+                frames_processed=frames_done,
+                total_frames=total,
+                stage=stage,
+            ))
+
+        if not segments:
+            split = ltx_auto_split(config, s, input_path, output_path, progress_callback=progress_callback)
+            if split is not None:
+                segments, splice_plan = split.segments, split.splice_plan
+                config = video_session_config(
+                    settings, codec=split.codec, encoder_settings=build_job_encoder_settings(settings, split.codec)
+                )
+
+        def run_pipeline() -> None:
+            pipeline = None
+            try:
+                pipeline = build_pipeline(
+                    config,
+                    s,
+                    input_path,
+                    output_path,
+                    progress_callback=progress_callback,
+                    segments=tuple(segments) or None,
+                    splice_plan=splice_plan,
+                )
+                self._current_pipeline = pipeline
+                if self._stop_event.is_set():
+                    pipeline.cancel()
+                pipeline.run()
+                if _pipeline_was_stopped(pipeline):
+                    raise ProcessingStopped("Processing stopped")
+            finally:
+                self._current_pipeline = None
+
+        run_with_resume_prompt(run_pipeline, self._confirm_replacing_progress)
+
+    def _confirm_replacing_progress(self, error: ResumeMismatchError) -> bool:
+        """Ask the user whether to discard saved progress that no longer matches the job."""
+        if self._on_resume_conflict is None:
+            return False
+        answer = self._on_resume_conflict(error.directory)
+        while not answer.done():
+            if self._stop_event.wait(0.1):
+                answer.cancel()
+                raise ProcessingStopped("Processing stopped")
+        if self._stop_event.is_set():
+            raise ProcessingStopped("Processing stopped")
+        if answer.result():
+            self._log("INFO", "Replacing saved progress after confirmation")
+        return answer.result()
+
+    def _prepare_job_detector(
+        self,
+        config: SessionConfig,
+        session: RestorationSession,
+    ) -> None:
+        from lada_ltx.engine_compiler import EngineCompilationRequest, ensure_engines_compiled
+
+        ensure_engines_compiled(
+            EngineCompilationRequest(
+                device=str(session.device),
+                fp16=config.fp16,
+                detection=True,
+                detection_model_name=config.detection_model_name,
+                detection_model_path=str(config.detection_model_path),
+                detection_batch_size=config.batch_size,
+            ),
+            log_callback=lambda msg: self._log("INFO", msg),
+        )
+
+    def _close_video_session(self):
+        if self._video_session is None:
+            return
+        s = self._video_session
+        self._video_session = None
+        s.close()
+        release_session_memory(s.device)
+        self._log("INFO", "Restoration models unloaded")
+
+    def _ensure_image_session(self):
+        """Load the rf-detr detector + SD 1.5 restorer once; reused across image jobs."""
+        if self._img_session is not None:
+            return
+        self._img_session = build_image_session(
+            self._settings,
+            log=lambda msg: self._log("INFO", msg),
+        )
+        self._log("INFO", "SD 1.5 model loaded (reused across image jobs)")
+
+    def _run_image_job(self, job_id: int, input_path: Path, output_path: Path):
+        """Restore a still image with the (shared) SD 1.5 inpaint session."""
+        from lada_ltx.image_restore import clamp_strength, restore_image, variant_output_paths
+        from lada_ltx.media import image_io
+        from lada_ltx.restorer.sd15_inpaint_restorer import DEFAULT_FREEU
+
+        self._ensure_image_session()
+        detector, restorer, device = self._img_session
+        settings = self._settings
+
+        if self._stop_event.is_set():
+            raise ProcessingStopped("Processing stopped")
+        self._progress(ProgressUpdate(job_id=job_id, status=JobStatus.PROCESSING, progress=20.0, message="Detecting mosaics"))
+
+        num_variants = max(1, int(settings.image_restore_variants))
+        freeu = dict(DEFAULT_FREEU) if bool(settings.image_restore_freeu) else None
+        strength = clamp_strength(float(settings.image_restore_strength))
+
+        img = image_io.read_image_rgb_chw(input_path)
+        outputs = restore_image(
+            img, detector, restorer,
+            device=device, fp16=settings.fp16_mode,
+            steps=int(settings.image_restore_steps),
+            strength=strength, seed=int(settings.image_restore_seed),
+            num_variants=num_variants, freeu=freeu,
+        )
+        for path, out in zip(variant_output_paths(output_path, num_variants), outputs):
+            image_io.write_image_rgb_chw(path, out)
+            self._log("INFO", f"Wrote {path.name}")
+        self._progress(ProgressUpdate(job_id=job_id, status=JobStatus.PROCESSING, progress=100.0))
+
+    def _close_image_session(self):
+        if self._img_session is None:
+            return
+        detector, restorer, _ = self._img_session
+        self._img_session = None
+        detector.close()
+        restorer.close()
+        import gc
+        import torch
+        for _ in range(3):
+            gc.collect()
+        _cleanup_torch(torch)
+        self._log("INFO", "SD 1.5 model unloaded")
+

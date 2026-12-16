@@ -1,0 +1,3 @@
+[submodule "lada_ltx/protection"]
+	path = lada_ltx/protection
+	url = ./lada_ltx/protection

@@ -1,0 +1,89 @@
+.venv/
+venv/
+ENV/
+env/
+
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.pdb
+*.so
+
+.agents/
+.serena/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+project-details.mdc
+log*.txt
+build/
+skills-lock.json
+dist/
+dist-old/
+dist_linux/
+dist_linux_amd/
+dist_nuitka/
+dist_nuitka_amd/
+dist_nuitka_win/
+dist_nuitka_win_amd/
+/dist_nuitka*/
+nuitka-crash-report*.xml
+release/
+*.egg-info/
+.eggs/
+
+# PyInstaller
+*.spec.bak
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs/editors
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# GUI settings
+lada_ltx/settings.json
+
+# Cursor
+.cursor/
+.windsurf/
+
+# Claude
+CLAUDE.md
+
+/test.py
+*.onnx
+*.engine
+*.pt
+*.pth
+model_weights/
+dist_windows/
+dist_windows_amd/
+/dist_windows*/
+
+.repowise/
+.repowise-workspace/
+.repowise-workspace.yaml
+.mcp.json
+AGENTS.md
+assets/benchmark/
+
+# release-built native LTX block (lada_ltx.ltx.native.prebuild)
+lada_ltx/ltx/native/prebuilt/
+
+# bundled runtime, dependencies and run caches shipped with release packages (not source)
+/runtime/
+/.pydeps/
+/.ltx-*/
+/studio_data/

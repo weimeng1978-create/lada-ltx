@@ -1,0 +1,4 @@
+[run]
+omit =
+    lada_ltx/models/basicvsrpp/mmagic/*
+
