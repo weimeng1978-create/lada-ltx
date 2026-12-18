@@ -4,6 +4,8 @@
 
 Restore videos with pixelated / mosaic regions.
 
+<video src="demo/mosaic_restore.mp4" controls muted loop playsinline width="360"></video>
+
 ![Lada-LTX main window](screenshot/en.png)
 
 ## Overview

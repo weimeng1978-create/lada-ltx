@@ -4,6 +4,8 @@
 
 修復帶有馬賽克 / 打碼區域的影片。
 
+<video src="demo/mosaic_restore.mp4" controls muted loop playsinline width="360"></video>
+
 ![Lada-LTX 主視窗](screenshot/zh-t.png)
 
 ## 概述

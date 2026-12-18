@@ -4,6 +4,8 @@
 
 修复带有马赛克 / 打码区域的视频。
 
+<video src="demo/mosaic_restore.mp4" controls muted loop playsinline width="360"></video>
+
 ![Lada-LTX 主窗口](screenshot/zh-s.png)
 
 ## 概述
