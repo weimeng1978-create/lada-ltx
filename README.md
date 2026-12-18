@@ -122,3 +122,7 @@ Useful options (see `--help` for the full list):
 ## License
 
 Unless a file states otherwise, the public application source is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). Code and models derived from Lada remain under their applicable AGPL-3.0 notices; the LTX restoration code and model weights are covered by the LTX-2.x Community License. See the license and notice files distributed with the release packages for full details.
+
+<video src="https://raw.githubusercontent.com/weimeng1978-create/lada-ltx/main/demo/mosaic_restore.mp4" controls width="360"></video>
+
+<video src="https://github.com/weimeng1978-create/lada-ltx/raw/main/demo/mosaic_restore.mp4" controls width="360"></video>
