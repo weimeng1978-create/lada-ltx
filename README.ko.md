@@ -4,7 +4,7 @@
 
 모자이크 / 픽셀화된 영역이 있는 동영상을 복원합니다.
 
-<video src="demo/mosaic_restore.mp4" controls muted loop playsinline width="360"></video>
+[![Lada-LTX 데모: 모자이크 복원](demo/mosaic_restore.gif)](demo/mosaic_restore.mp4)
 
 ![Lada-LTX 메인 창](screenshot/kr.png)
 

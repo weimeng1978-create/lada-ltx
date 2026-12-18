@@ -4,7 +4,7 @@
 
 モザイク / ピクセル化された領域のある動画を修復します。
 
-<video src="demo/mosaic_restore.mp4" controls muted loop playsinline width="360"></video>
+[![Lada-LTX デモ：モザイク修復](demo/mosaic_restore.gif)](demo/mosaic_restore.mp4)
 
 ![Lada-LTX メインウィンドウ](screenshot/jp.png)
 
